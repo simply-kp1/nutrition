@@ -7,6 +7,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# OPENAI_API_KEY must be injected by the runtime/environment; never commit it.
+if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+  echo "warning: OPENAI_API_KEY is not set; food analysis will show a configuration error" >&2
+fi
+
 # Group-writable so any team member can publish over another member's build.
 umask 002
 mkdir -p .run
