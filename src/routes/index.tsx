@@ -44,7 +44,7 @@ const saveEmail = createServerFn({ method: "POST" })
   });
 
 /* ================================================================== */
-/* Demo data — simulated meals (client-side only)                      */
+/* Meal analysis                                                       */
 /* ================================================================== */
 
 type Meal = {
@@ -64,82 +64,61 @@ type Meal = {
   highlights: string[];
 };
 
-const MEALS: Meal[] = [
-  {
-    name: "Grilled Chicken Salad",
-    emoji: "🥗",
-    calories: 485,
-    protein: 42,
-    carbs: 28,
-    fat: 22,
-    fiber: 6,
-    sodium: 780,
-    vita: 15,
-    vitc: 40,
-    iron: 10,
-    calcium: 8,
-    confidence: 94,
-    highlights: ["High protein", "Low carb"],
-  },
-  {
-    name: "Salmon Buddha Bowl",
-    emoji: "🍣",
-    calories: 620,
-    protein: 38,
-    carbs: 52,
-    fat: 26,
-    fiber: 10,
-    sodium: 890,
-    vita: 25,
-    vitc: 30,
-    iron: 12,
-    calcium: 9,
-    confidence: 96,
-    highlights: ["Omega-3 rich", "High fiber"],
-  },
-  {
-    name: "Avocado Toast & Eggs",
-    emoji: "🍳",
-    calories: 430,
-    protein: 24,
-    carbs: 38,
-    fat: 21,
-    fiber: 9,
-    sodium: 610,
-    vita: 18,
-    vitc: 24,
-    iron: 14,
-    calcium: 7,
-    confidence: 92,
-    highlights: ["Healthy fats", "Slow-release carbs"],
-  },
-  {
-    name: "Greek Yogurt Berry Parfait",
-    emoji: "🫐",
-    calories: 310,
-    protein: 22,
-    carbs: 44,
-    fat: 6,
-    fiber: 5,
-    sodium: 140,
-    vita: 4,
-    vitc: 18,
-    iron: 4,
-    calcium: 25,
-    confidence: 97,
-    highlights: ["High calcium", "Low fat"],
-  },
-];
+const fallbackMeal = (message: string): Meal => ({
+  name: `Analysis unavailable: ${message}`,
+  emoji: "⚠️",
+  calories: 0, protein: 0, carbs: 0, fat: 0, fiber: 0, sodium: 0,
+  vita: 0, vitc: 0, iron: 0, calcium: 0, confidence: 0,
+  highlights: [],
+});
 
-/** Deterministic pick from the demo meals based on the file name. */
-function pickMeal(fileName: string): Meal {
-  const base = fileName.replace(/\.[^.]+$/, "").toLowerCase();
-  let hash = 0;
-  for (let i = 0; i < base.length; i++) {
-    hash = (hash * 31 + base.charCodeAt(i)) >>> 0;
-  }
-  return MEALS[hash % MEALS.length];
-}
+const analyzeMeal = createServerFn({ method: "POST" })
+  .validator((d: unknown) => {
+    const image = typeof d === "object" && d !== null && "image" in d
+      ? String((d as { image: unknown }).image ?? "") : "";
+    if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)) {
+      throw new Error("Please provide a valid image.");
+    }
+    if (image.length > 8_000_000) throw new Error("Image is too large.");
+    return { image };
+  })
+  .handler(async ({ data }): Promise<Meal> => {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) return fallbackMeal("the AI service is not configured");
+    try {
+      const response = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model: "gpt-4o",
+          max_tokens: 500,
+          response_format: { type: "json_object" },
+          messages: [{ role: "user", content: [
+            { type: "text", text: "Analyze this food photo. Identify the meal and estimate the nutrition for the visible serving. Return ONLY JSON with exactly these fields: name (string), emoji (string), calories (number), protein (g number), carbs (g number), fat (g number), fiber (g number), sodium (mg number), vita (%DV number), vitc (%DV number), iron (%DV number), calcium (%DV number), confidence (0-100 number), highlights (string array of 1-2 key nutritional callouts). Be honest about uncertainty." },
+            { type: "image_url", image_url: { url: data.image } },
+          ] }],
+        }),
+      });
+      if (!response.ok) throw new Error(`AI service returned ${response.status}`);
+      const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+      const parsed = JSON.parse(body.choices?.[0]?.message?.content ?? "") as Partial<Meal>;
+      const numeric = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
+      return {
+        name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Unknown meal",
+        emoji: typeof parsed.emoji === "string" ? parsed.emoji : "🍽️",
+        calories: numeric(parsed.calories), protein: numeric(parsed.protein), carbs: numeric(parsed.carbs),
+        fat: numeric(parsed.fat), fiber: numeric(parsed.fiber), sodium: numeric(parsed.sodium),
+        vita: numeric(parsed.vita), vitc: numeric(parsed.vitc), iron: numeric(parsed.iron), calcium: numeric(parsed.calcium),
+        confidence: Math.max(0, Math.min(100, numeric(parsed.confidence))),
+        highlights: Array.isArray(parsed.highlights) ? parsed.highlights.filter((h): h is string => typeof h === "string").slice(0, 2) : [],
+      };
+    } catch (error) {
+      console.error("Meal analysis failed", error);
+      return fallbackMeal("we couldn't analyze this photo");
+    }
+  });
+
+// Previous simulated MEALS/pickMeal implementation intentionally removed.
 
 const macroPct = (grams: number, max: number) =>
   Math.min(100, Math.round((grams / max) * 100));
@@ -381,17 +360,37 @@ type DemoState =
   | { phase: "scanning"; previewUrl: string }
   | { phase: "done"; previewUrl: string; meal: Meal };
 
+/** Resize in-browser before encoding so uploads stay quick and inexpensive. */
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read that image."));
+    reader.onload = () => {
+      const image = new Image();
+      image.onerror = () => reject(new Error("That image could not be decoded."));
+      image.onload = () => {
+        const scale = Math.min(1, 1024 / Math.max(image.naturalWidth, image.naturalHeight));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
+      };
+      image.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 function DemoSection() {
   const [state, setState] = useState<DemoState>({ phase: "idle" });
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<string | null>(null);
-  const timersRef = useRef<number[]>([]);
 
   useEffect(() => {
     return () => {
-      timersRef.current.forEach((t) => window.clearTimeout(t));
       if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     };
   }, []);
@@ -401,31 +400,35 @@ function DemoSection() {
     previewRef.current = url;
   };
 
-  const acceptFile = (file: File | undefined | null) => {
+  const acceptFile = async (file: File | undefined | null) => {
     if (!file) return;
-    const isImage =
-      file.type.startsWith("image/") && /\.(jpe?g|png|webp)$/i.test(file.name);
+    const isImage = file.type.startsWith("image/") && /\.(jpe?g|png|webp)$/i.test(file.name);
     if (!isImage) {
       setError("Please upload a photo in JPG, PNG, or WebP format.");
       setState({ phase: "idle" });
       return;
     }
-    timersRef.current.forEach((t) => window.clearTimeout(t));
-    timersRef.current = [];
     setError(null);
     setPreview(URL.createObjectURL(file));
     const previewUrl = previewRef.current!;
     setState({ phase: "scanning", previewUrl });
-    timersRef.current.push(
-      window.setTimeout(() => {
-        setState({ phase: "done", previewUrl, meal: pickMeal(file.name) });
-      }, 2600),
-    );
+    try {
+      const image = await fileToDataUrl(file);
+      const meal = await analyzeMeal({ data: { image } });
+      if (meal.name.startsWith("Analysis unavailable:")) {
+        setError("Couldn't analyze this photo — try another angle.");
+        setState({ phase: "idle" });
+        return;
+      }
+      setState({ phase: "done", previewUrl, meal });
+    } catch (analysisError) {
+      console.error(analysisError);
+      setError("Couldn't analyze this photo — try another angle.");
+      setState({ phase: "idle" });
+    }
   };
 
   const reset = () => {
-    timersRef.current.forEach((t) => window.clearTimeout(t));
-    timersRef.current = [];
     setPreview(null);
     setError(null);
     setState({ phase: "idle" });
@@ -452,8 +455,8 @@ function DemoSection() {
             See it in action
           </h2>
           <p className="mt-4 text-lg text-gray-600">
-            Upload a food photo and watch the scan. This is a simulated preview
-            of the full product — your photo never leaves your device.
+            Upload a food photo and watch the scan. Our AI identifies the meal and
+            estimates calories, macros, and key micronutrients in seconds.
           </p>
         </div>
 
